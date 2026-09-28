@@ -1,0 +1,640 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Dock</title>
+<link rel="icon" href="data:,">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+  :root{
+    --ink:#10151b;
+    --panel:#171f27;
+    --panel-2:#1d2732;
+    --line:#2a3540;
+    --text:#e9edf1;
+    --muted:#8b98a6;
+    --signal:#ff7a33;
+    --signal-dim:#5c3a24;
+    --radio:#4fd1c5;
+    --radio-dim:#2c4b48;
+    --danger:#e0596b;
+    --radius:10px;
+    font-size:16px;
+  }
+  *{box-sizing:border-box;}
+  html,body{margin:0;padding:0;}
+  body{
+    background:var(--ink);
+    color:var(--text);
+    font-family:'Space Grotesk', ui-sans-serif, -apple-system, 'Segoe UI', sans-serif;
+    min-height:100vh;
+    line-height:1.45;
+  }
+  .mono{
+    font-family:'IBM Plex Mono', ui-monospace, 'SF Mono', 'Cascadia Code', monospace;
+  }
+  a{color:inherit;}
+
+  /* ---------- top bar ---------- */
+  .topbar{
+    display:flex;
+    align-items:flex-end;
+    justify-content:space-between;
+    gap:16px;
+    padding:28px clamp(16px,4vw,48px) 20px;
+    border-bottom:1px solid var(--line);
+    flex-wrap:wrap;
+  }
+  .title-row{display:flex;align-items:center;gap:10px;}
+  h1{
+    font-size:clamp(28px,4vw,38px);
+    font-weight:700;
+    margin:0;
+    letter-spacing:-0.01em;
+  }
+  h1[contenteditable="true"]{
+    outline:2px dashed var(--signal);
+    outline-offset:6px;
+    border-radius:4px;
+    padding:0 4px;
+  }
+  .edit-title{
+    background:none;
+    border:1px solid var(--line);
+    color:var(--muted);
+    border-radius:6px;
+    width:30px;height:30px;
+    display:inline-flex;align-items:center;justify-content:center;
+    cursor:pointer;
+    font-size:14px;
+    flex-shrink:0;
+  }
+  .edit-title:hover{color:var(--text);border-color:var(--muted);}
+  .tagline{color:var(--muted);font-size:14px;margin-top:4px;}
+  .status{
+    text-align:right;
+    color:var(--muted);
+    font-size:13px;
+    line-height:1.7;
+  }
+  .status .dot{
+    display:inline-block;width:7px;height:7px;border-radius:50%;
+    background:var(--signal);margin-right:6px;
+    box-shadow:0 0 0 3px var(--signal-dim);
+  }
+
+  /* ---------- layout ---------- */
+  .grid{
+    display:grid;
+    grid-template-columns:1.4fr 1fr;
+    gap:1px;
+    background:var(--line);
+    min-height:calc(100vh - 96px);
+  }
+  @media (max-width:880px){
+    .grid{grid-template-columns:1fr;}
+  }
+  .pane{background:var(--ink);padding:clamp(16px,3vw,32px);}
+  .pane-head{
+    display:flex;align-items:baseline;justify-content:space-between;
+    margin-bottom:18px;
+  }
+  .pane-head h2{
+    font-size:13px;
+    font-weight:600;
+    letter-spacing:0.04em;
+    color:var(--muted);
+    margin:0;
+  }
+  .pane-head .count{color:var(--muted);font-size:12px;}
+
+  /* ---------- drop zone ---------- */
+  .dropzone{
+    border:1.5px dashed var(--line);
+    border-radius:var(--radius);
+    padding:28px 20px;
+    text-align:center;
+    cursor:pointer;
+    transition:border-color .15s ease, background .15s ease;
+    margin-bottom:20px;
+  }
+  .dropzone:hover{border-color:#3a4753;}
+  .dropzone.drag{
+    border-color:var(--signal);
+    background:rgba(255,122,51,0.06);
+  }
+  .dropzone .dz-main{font-size:15px;font-weight:500;}
+  .dropzone .dz-sub{font-size:13px;color:var(--muted);margin-top:4px;}
+  .dropzone input{display:none;}
+  .btn{
+    appearance:none;
+    border:1px solid var(--line);
+    background:var(--panel);
+    color:var(--text);
+    padding:9px 16px;
+    border-radius:8px;
+    font-family:inherit;
+    font-size:14px;
+    font-weight:500;
+    cursor:pointer;
+    transition:border-color .15s ease, background .15s ease;
+  }
+  .btn:hover{border-color:#3a4753;background:var(--panel-2);}
+  .btn-signal{background:var(--signal);border-color:var(--signal);color:#241005;font-weight:600;}
+  .btn-signal:hover{background:#ff8a4d;border-color:#ff8a4d;}
+  .btn-radio{background:var(--radio);border-color:var(--radio);color:#04211f;font-weight:600;}
+  .btn-radio:hover{background:#6fe0d4;border-color:#6fe0d4;}
+  .btn-ghost{background:none;}
+  .btn:disabled{opacity:.5;cursor:default;}
+
+  /* upload progress list */
+  .uploads{display:flex;flex-direction:column;gap:8px;margin-bottom:16px;}
+  .upload-row{
+    background:var(--panel);
+    border:1px solid var(--line);
+    border-radius:8px;
+    padding:10px 12px;
+  }
+  .upload-row .name{font-size:13px;margin-bottom:6px;display:flex;justify-content:space-between;gap:8px;}
+  .upload-row .name span:last-child{color:var(--muted);font-family:'IBM Plex Mono',monospace;font-size:12px;}
+  .bar-track{height:5px;border-radius:4px;background:var(--line);overflow:hidden;}
+  .bar-fill{height:100%;background:var(--signal);width:0%;transition:width .1s linear;}
+  .upload-row.done .bar-fill{background:#5fd08a;}
+  .upload-row.error .bar-fill{background:var(--danger);}
+
+  /* ---------- file manifest ---------- */
+  .manifest{display:flex;flex-direction:column;gap:8px;}
+  .empty{
+    color:var(--muted);font-size:14px;
+    border:1px solid var(--line);border-radius:var(--radius);
+    padding:22px;text-align:center;
+  }
+  .file-row{
+    display:flex;align-items:center;gap:12px;
+    background:var(--panel);
+    border:1px solid var(--line);
+    border-radius:8px;
+    padding:11px 12px;
+  }
+  .file-icon{
+    width:36px;height:36px;flex-shrink:0;
+    border-radius:7px;
+    display:flex;align-items:center;justify-content:center;
+    background:var(--panel-2);
+    font-size:11px;font-weight:700;letter-spacing:.02em;
+    color:var(--muted);
+    font-family:'IBM Plex Mono',monospace;
+  }
+  .file-icon.pdf{color:#e0596b;}
+  .file-icon.video{color:#c792ea;}
+  .file-icon.audio{color:var(--radio);}
+  .file-icon.image{color:#7ec4ff;}
+  .file-icon.doc{color:#7fb3e0;}
+  .file-icon.sheet{color:#8fd19e;}
+  .file-icon.slide{color:#f2b56b;}
+  .file-icon.archive{color:#d8c26a;}
+  .file-meta{flex:1;min-width:0;}
+  .file-name{
+    font-size:14px;font-weight:500;
+    white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+  }
+  .file-sub{
+    font-size:12px;color:var(--muted);
+    font-family:'IBM Plex Mono',monospace;
+    margin-top:2px;
+  }
+  .file-actions{display:flex;gap:6px;flex-shrink:0;}
+  .icon-btn{
+    width:32px;height:32px;
+    border-radius:7px;
+    border:1px solid var(--line);
+    background:var(--panel-2);
+    color:var(--muted);
+    display:flex;align-items:center;justify-content:center;
+    cursor:pointer;
+    text-decoration:none;
+    font-size:14px;
+  }
+  .icon-btn:hover{color:var(--text);border-color:#3a4753;}
+  .icon-btn.danger:hover{color:var(--danger);border-color:var(--danger);}
+
+  /* ---------- radio / messages ---------- */
+  .composer{margin-bottom:18px;}
+  textarea{
+    width:100%;
+    resize:vertical;
+    min-height:64px;
+    background:var(--panel);
+    border:1px solid var(--line);
+    color:var(--text);
+    border-radius:8px;
+    padding:10px 12px;
+    font-family:'IBM Plex Mono', monospace;
+    font-size:13px;
+    margin-bottom:10px;
+  }
+  textarea:focus{outline:none;border-color:var(--radio);}
+  .composer-actions{display:flex;justify-content:flex-end;gap:8px;}
+  .log{display:flex;flex-direction:column;gap:8px;}
+  .log-row{
+    background:var(--panel);
+    border:1px solid var(--line);
+    border-left:2px solid var(--radio-dim);
+    border-radius:8px;
+    padding:10px 12px;
+  }
+  .log-head{
+    display:flex;justify-content:space-between;align-items:center;
+    margin-bottom:6px;
+  }
+  .log-time{font-size:11px;color:var(--muted);font-family:'IBM Plex Mono',monospace;}
+  .log-actions{display:flex;gap:4px;}
+  .log-text{
+    font-size:13.5px;
+    font-family:'IBM Plex Mono', monospace;
+    white-space:pre-wrap;
+    word-break:break-word;
+  }
+  .log-text a{color:var(--radio);text-decoration:underline;}
+
+  /* toast */
+  .toast{
+    position:fixed;bottom:20px;left:50%;transform:translateX(-50%) translateY(20px);
+    background:var(--panel-2);
+    border:1px solid var(--line);
+    color:var(--text);
+    padding:10px 18px;
+    border-radius:8px;
+    font-size:13px;
+    opacity:0;
+    transition:opacity .2s ease, transform .2s ease;
+    pointer-events:none;
+    z-index:50;
+  }
+  .toast.show{opacity:1;transform:translateX(-50%) translateY(0);}
+
+  ::selection{background:var(--signal);color:#241005;}
+  @media (prefers-reduced-motion: reduce){
+    *{transition:none !important;}
+  }
+</style>
+</head>
+<body>
+
+<div class="topbar">
+  <div>
+    <div class="title-row">
+      <h1 id="pageTitle">Dock</h1>
+      <button class="edit-title" id="editTitleBtn" title="Rename this page" aria-label="Rename this page">✎</button>
+    </div>
+    <div class="tagline">Drop a file in, share the link, grab it from any device on this network.</div>
+  </div>
+  <div class="status">
+    <div><span class="dot"></span><span id="fileCount">0 files</span></div>
+    <div class="mono" id="hostLine">&nbsp;</div>
+  </div>
+</div>
+
+<div class="grid">
+
+  <!-- ---------------- DOCK (files) ---------------- -->
+  <section class="pane">
+    <div class="pane-head">
+      <h2>DOCK</h2>
+      <span class="count" id="dockCount"></span>
+    </div>
+
+    <label class="dropzone" id="dropzone">
+      <div class="dz-main">Drag files here, or click to choose</div>
+      <div class="dz-sub">Large files are fine — video, audio, archives, whatever.</div>
+      <input type="file" id="fileInput" multiple>
+    </label>
+
+    <div class="uploads" id="uploads"></div>
+
+    <div class="manifest" id="manifest">
+      <div class="empty">Nothing here yet. Uploaded and dropped-in files will show up in this list automatically.</div>
+    </div>
+  </section>
+
+  <!-- ---------------- RADIO (messages) ---------------- -->
+  <section class="pane">
+    <div class="pane-head">
+      <h2>RADIO</h2>
+      <span class="count">for links &amp; notes</span>
+    </div>
+
+    <div class="composer">
+      <textarea id="messageInput" placeholder="Say Hi..."></textarea>
+      <div class="composer-actions">
+        <button class="btn btn-radio" id="sendBtn">Send</button>
+      </div>
+    </div>
+
+    <div class="log" id="log"></div>
+  </section>
+
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+const $ = (sel, root=document) => root.querySelector(sel);
+const $$ = (sel, root=document) => Array.from(root.querySelectorAll(sel));
+
+const state = { files: [], messages: [] };
+
+// ---------- toast ----------
+let toastTimer;
+function toast(msg){
+  const el = $('#toast');
+  el.textContent = msg;
+  el.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(()=>el.classList.remove('show'), 1800);
+}
+
+// ---------- title ----------
+async function loadConfig(){
+  try{
+    const res = await fetch('/api/config');
+    const cfg = await res.json();
+    applyTitle(cfg.title);
+  }catch(e){}
+}
+function applyTitle(title){
+  document.title = title;
+  $('#pageTitle').textContent = title;
+}
+$('#editTitleBtn').addEventListener('click', () => {
+  const h1 = $('#pageTitle');
+  h1.setAttribute('contenteditable', 'true');
+  h1.focus();
+  document.execCommand('selectAll', false, null);
+});
+$('#pageTitle').addEventListener('keydown', (e) => {
+  if(e.key === 'Enter'){ e.preventDefault(); $('#pageTitle').blur(); }
+  if(e.key === 'Escape'){ e.preventDefault(); loadConfig(); $('#pageTitle').blur(); }
+});
+$('#pageTitle').addEventListener('blur', async () => {
+  const h1 = $('#pageTitle');
+  h1.removeAttribute('contenteditable');
+  const title = h1.textContent.trim() || 'Dock';
+  document.title = title;
+  try{
+    await fetch('/api/config', {
+      method:'PUT',
+      headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({title})
+    });
+    toast('Title saved');
+  }catch(e){ toast('Could not save title'); }
+});
+
+// ---------- host line ----------
+$('#hostLine').textContent = location.host;
+
+// ---------- file icons ----------
+const ICON = {
+  pdf:'PDF', video:'VID', audio:'AUD', image:'IMG',
+  doc:'DOC', sheet:'XLS', slide:'PPT', archive:'ZIP', file:'FILE'
+};
+
+function renderManifest(){
+  const wrap = $('#manifest');
+  $('#fileCount').textContent = state.files.length + (state.files.length===1 ? ' file' : ' files');
+  $('#dockCount').textContent = state.files.length ? state.files.length + ' shared' : '';
+
+  if(!state.files.length){
+    wrap.innerHTML = '<div class="So empty.</div>';
+    return;
+  }
+
+  wrap.innerHTML = state.files.map(f => `
+    <div class="file-row" data-name="${escapeAttr(f.name)}">
+      <div class="file-icon ${f.kind}">${ICON[f.kind] || 'FILE'}</div>
+      <div class="file-meta">
+        <div class="file-name" title="${escapeAttr(f.name)}">${escapeHtml(f.name)}</div>
+        <div class="file-sub">${f.size_human} · ${timeAgo(f.modified)}</div>
+      </div>
+      <div class="file-actions">
+        <a class="icon-btn" href="/files/${encodeURIComponent(f.name)}?dl=1" title="Download" aria-label="Download ${escapeAttr(f.name)}">&#8595;</a>
+        <button class="icon-btn danger" data-action="delete-file" data-name="${escapeAttr(f.name)}" title="Remove" aria-label="Remove ${escapeAttr(f.name)}">&times;</button>
+      </div>
+    </div>
+  `).join('');
+}
+
+async function loadFiles(){
+  try{
+    const res = await fetch('/api/files', {cache:'no-store'});
+    const data = await res.json();
+    state.files = data.files || [];
+    renderManifest();
+  }catch(e){}
+}
+
+$('#manifest').addEventListener('click', async (e) => {
+  const btn = e.target.closest('[data-action="delete-file"]');
+  if(!btn) return;
+  const name = btn.dataset.name;
+  if(!confirm(`Remove "${name}" from the dock? This deletes the file.`)) return;
+  try{
+    const res = await fetch('/files/' + encodeURIComponent(name), {method:'DELETE'});
+    const data = await res.json();
+    state.files = data.files || [];
+    renderManifest();
+    toast('Removed ' + name);
+  }catch(err){ toast('Could not remove file'); }
+});
+
+// ---------- upload ----------
+const fileInput = $('#fileInput');
+const dropzone = $('#dropzone');
+
+fileInput.addEventListener('change', () => {
+  if(fileInput.files.length) uploadFiles(fileInput.files);
+  fileInput.value = '';
+});
+
+['dragenter','dragover'].forEach(ev => dropzone.addEventListener(ev, (e) => {
+  e.preventDefault(); dropzone.classList.add('drag');
+}));
+['dragleave','drop'].forEach(ev => dropzone.addEventListener(ev, (e) => {
+  e.preventDefault();
+  if(ev === 'drop'){
+    dropzone.classList.remove('drag');
+    const files = e.dataTransfer.files;
+    if(files.length) uploadFiles(files);
+  } else if (e.target === dropzone) {
+    dropzone.classList.remove('drag');
+  }
+}));
+
+// also allow dropping anywhere on the page
+window.addEventListener('dragover', e => e.preventDefault());
+window.addEventListener('drop', e => {
+  if(e.target.closest('#dropzone')) return;
+  e.preventDefault();
+  if(e.dataTransfer.files.length) uploadFiles(e.dataTransfer.files);
+});
+
+function uploadFiles(fileList){
+  Array.from(fileList).forEach(uploadOne);
+}
+
+function uploadOne(file){
+  const id = 'u' + Math.random().toString(36).slice(2);
+  const row = document.createElement('div');
+  row.className = 'upload-row';
+  row.id = id;
+  row.innerHTML = `
+    <div class="name"><span>${escapeHtml(file.name)}</span><span class="pct">0%</span></div>
+    <div class="bar-track"><div class="bar-fill"></div></div>
+  `;
+  $('#uploads').appendChild(row);
+
+  const fd = new FormData();
+  fd.append('files', file, file.name);
+
+  const xhr = new XMLHttpRequest();
+  xhr.open('POST', '/api/upload');
+  xhr.upload.addEventListener('progress', (e) => {
+    if(!e.lengthComputable) return;
+    const pct = Math.round((e.loaded / e.total) * 100);
+    row.querySelector('.bar-fill').style.width = pct + '%';
+    row.querySelector('.pct').textContent = pct + '%';
+  });
+  xhr.onload = () => {
+    if(xhr.status >= 200 && xhr.status < 300){
+      row.classList.add('done');
+      row.querySelector('.pct').textContent = 'done';
+      try{
+        const data = JSON.parse(xhr.responseText);
+        state.files = data.files || state.files;
+        renderManifest();
+      }catch(e){ loadFiles(); }
+      toast('Uploaded ' + file.name);
+      setTimeout(() => row.remove(), 2500);
+    } else {
+      row.classList.add('error');
+      row.querySelector('.pct').textContent = 'failed';
+      toast('Upload failed: ' + file.name);
+    }
+  };
+  xhr.onerror = () => {
+    row.classList.add('error');
+    row.querySelector('.pct').textContent = 'failed';
+    toast('Upload failed: ' + file.name);
+  };
+  xhr.send(fd);
+}
+
+// ---------- messages / radio ----------
+function linkify(text){
+  const escaped = escapeHtml(text);
+  return escaped.replace(/(https?:\/\/[^\s<]+)/g, '<a href="$1" target="_blank" rel="noopener">$1</a>');
+}
+
+function renderLog(){
+  const wrap = $('#log');
+  if(!state.messages.length){
+    wrap.innerHTML = '<div class="Say Hii...</div>';
+    return;
+  }
+  wrap.innerHTML = state.messages.map(m => `
+    <div class="log-row" data-id="${m.id}">
+      <div class="log-head">
+        <span class="log-time">${timeAgo(m.created)}</span>
+        <div class="log-actions">
+          <button class="icon-btn" data-action="copy-msg" data-id="${m.id}" title="Copy">&#10697;</button>
+          <button class="icon-btn danger" data-action="delete-msg" data-id="${m.id}" title="Delete">&times;</button>
+        </div>
+      </div>
+      <div class="log-text">${linkify(m.text)}</div>
+    </div>
+  `).join('');
+}
+
+async function loadMessages(){
+  try{
+    const res = await fetch('/api/messages', {cache:'no-store'});
+    const data = await res.json();
+    state.messages = data.messages || [];
+    renderLog();
+  }catch(e){}
+}
+
+$('#sendBtn').addEventListener('click', sendMessage);
+$('#messageInput').addEventListener('keydown', (e) => {
+  if(e.key === 'Enter' && (e.metaKey || e.ctrlKey)){
+    e.preventDefault();
+    sendMessage();
+  }
+});
+
+async function sendMessage(){
+  const box = $('#messageInput');
+  const text = box.value.trim();
+  if(!text) return;
+  try{
+    const res = await fetch('/api/messages', {
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({text})
+    });
+    const data = await res.json();
+    state.messages = data.messages || [];
+    renderLog();
+    box.value = '';
+  }catch(e){ toast('Could not send message'); }
+}
+
+$('#log').addEventListener('click', async (e) => {
+  const copyBtn = e.target.closest('[data-action="copy-msg"]');
+  const delBtn = e.target.closest('[data-action="delete-msg"]');
+  if(copyBtn){
+    const row = state.messages.find(m => m.id === copyBtn.dataset.id);
+    if(row){
+      try{ await navigator.clipboard.writeText(row.text); toast('Copied'); }
+      catch(e){ toast('Could not copy'); }
+    }
+  }
+  if(delBtn){
+    try{
+      const res = await fetch('/api/messages/' + delBtn.dataset.id, {method:'DELETE'});
+      const data = await res.json();
+      state.messages = data.messages || [];
+      renderLog();
+    }catch(e){ toast('Could not delete'); }
+  }
+});
+
+// ---------- helpers ----------
+function escapeHtml(str){
+  return str.replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+function escapeAttr(str){ return escapeHtml(str); }
+
+function timeAgo(iso){
+  const then = new Date(iso).getTime();
+  const now = Date.now();
+  const diff = Math.max(0, Math.round((now - then) / 1000));
+  if(diff < 5) return 'just now';
+  if(diff < 60) return diff + 's ago';
+  if(diff < 3600) return Math.round(diff/60) + 'm ago';
+  if(diff < 86400) return Math.round(diff/3600) + 'h ago';
+  return Math.round(diff/86400) + 'd ago';
+}
+
+// ---------- boot ----------
+loadConfig();
+loadFiles();
+loadMessages();
+setInterval(loadFiles, 4000);
+setInterval(loadMessages, 4000);
+</script>
+</body>
+</html>
