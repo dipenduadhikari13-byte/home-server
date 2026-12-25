@@ -11,6 +11,13 @@ import time
 import uuid
 import socket
 import shutil
+import hashlib
+import hmac
+import secrets
+import threading
+import getpass
+import argparse
+from http.cookies import SimpleCookie
 import urllib.parse
 import mimetypes
 import ipaddress
@@ -38,6 +45,8 @@ DEFAULT_SECURITY = {
     "allowed_networks": [],       # e.g. ["192.168.1.0/24"]
     "blocked_ips": [],            # e.g. ["192.168.1.23"]
     "max_upload_bytes": 20 * 1024 * 1024 * 1024,  # 20 GiB per HTTP request
+    "password_salt": "",
+    "password_hash": "",
 }
 
 
@@ -46,6 +55,14 @@ SAFE_INLINE_MIME_PREFIXES = ("audio/", "video/")
 SAFE_INLINE_MIME_TYPES = {
     "image/jpeg", "image/png", "image/gif", "image/webp", "image/bmp"
 }
+
+PASSWORD_ITERATIONS = 310_000
+SESSION_TTL_SECONDS = 12 * 60 * 60
+SESSION_COOKIE = "DockSession"
+SESSIONS = {}
+SESSIONS_LOCK = threading.Lock()
+LOGIN_FAILURES = {}
+LOGIN_FAILURES_LOCK = threading.Lock()
 
 # --------------------------------------------------------------------------
 # Small helpers
@@ -99,6 +116,41 @@ def get_security():
         merged["blocked_ips"] = []
 
     return merged
+
+
+def password_is_configured():
+    sec = get_security()
+    return bool(sec.get("password_salt") and sec.get("password_hash"))
+
+
+def set_access_password(password):
+    salt = secrets.token_bytes(16)
+    digest = hashlib.pbkdf2_hmac(
+        "sha256", password.encode("utf-8"), salt, PASSWORD_ITERATIONS
+    )
+    sec = get_security()
+    sec["password_salt"] = salt.hex()
+    sec["password_hash"] = digest.hex()
+    save_json(SECURITY_PATH, sec)
+    try:
+        os.chmod(SECURITY_PATH, 0o600)
+    except OSError:
+        pass
+
+
+def verify_access_password(password):
+    sec = get_security()
+    if not sec.get("password_salt") or not sec.get("password_hash"):
+        return False
+    try:
+        salt = bytes.fromhex(sec["password_salt"])
+        expected = bytes.fromhex(sec["password_hash"])
+    except (TypeError, ValueError):
+        return False
+    actual = hashlib.pbkdf2_hmac(
+        "sha256", password.encode("utf-8"), salt, PASSWORD_ITERATIONS
+    )
+    return hmac.compare_digest(actual, expected)
 
 
 def get_client_ip(handler):
@@ -272,6 +324,9 @@ def file_kind(name):
 
 
 
+RENAME_LOCK = threading.Lock()
+
+
 class MultipartError(Exception):
     pass
 
@@ -318,7 +373,9 @@ def stream_multipart(rfile, content_length, boundary, upload_dir, on_progress=No
         buf += data
         return True
 
-    while True:
+    part_path = None
+    try:
+     while True:
         progressed = True
         while progressed:
             progressed = False
@@ -354,16 +411,14 @@ def stream_multipart(rfile, content_length, boundary, upload_dir, on_progress=No
                     if ":" in line:
                         k, v = line.split(":", 1)
                         headers[k.strip().lower()] = v.strip()
-                disp = parse_content_disposition(
-                    headers.get("content-disposition", "")
-                )
+                raw = headers.get("content-disposition", "")
+                disp = {k: v for k, v in re.findall(r'\b(name|filename)="([^"]*)"', raw)}
                 filename = disp.get("filename")
                 current_field_name = disp.get("name")
                 if filename:
-                    filename = safe_filename(urllib.parse.unquote(filename))
+                    filename = safe_filename(filename.replace("%22", '"'))
                     
-                    target_name = unique_path(upload_dir, filename)
-                    target_path = os.path.join(upload_dir, target_name)
+                    target_path = os.path.join(upload_dir, f".{uuid.uuid4().hex}.part")
 
                     
                     fd = os.open(
@@ -372,7 +427,8 @@ def stream_multipart(rfile, content_length, boundary, upload_dir, on_progress=No
                         0o600,
                     )
                     file_handle = os.fdopen(fd, "wb")
-                    current_target_name = target_name
+                    current_target_name = filename
+                    part_path = target_path
                 else:
                     file_handle = None
                     current_field_data = b""
@@ -403,7 +459,10 @@ def stream_multipart(rfile, content_length, boundary, upload_dir, on_progress=No
                         if on_progress:
                             on_progress(written_total)
                         file_handle.close()
-                        saved.append(current_target_name)
+                        with RENAME_LOCK:
+                            final = unique_path(upload_dir, current_target_name)
+                            os.replace(part_path, os.path.join(upload_dir, final))
+                        saved.append(final)
                         current_target_name = None
                         file_handle = None
                     else:
@@ -425,6 +484,12 @@ def stream_multipart(rfile, content_length, boundary, upload_dir, on_progress=No
                 if file_handle:
                     file_handle.close()
             break
+    finally:
+
+        if file_handle:
+            file_handle.close()
+        if part_path and os.path.exists(part_path):
+            os.remove(part_path)
 
     return saved, fields
 
@@ -440,7 +505,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def setup(self):
         super().setup()
-        # Drop connections that stop sending/receiving data indefinitely.
         self.connection.settimeout(60)
 
     def _check_client(self):
@@ -458,9 +522,110 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return False
         return True
 
+    def _get_session_token(self):
+        raw_cookie = self.headers.get("Cookie", "")
+        cookie = SimpleCookie()
+        try:
+            cookie.load(raw_cookie)
+        except Exception:
+            return None
+        morsel = cookie.get(SESSION_COOKIE)
+        return morsel.value if morsel else None
+
+    def _is_authenticated(self):
+        token = self._get_session_token()
+        if not token:
+            return False
+        now = time.time()
+        with SESSIONS_LOCK:
+            expires = SESSIONS.get(token)
+            if expires is None:
+                return False
+            if expires <= now:
+                SESSIONS.pop(token, None)
+                return False
+            return True
+
+    def _require_auth(self):
+        if not password_is_configured() or self._is_authenticated():
+            return True
+        self._send_error_json(401, "Authentication required")
+        return False
+
+    def _read_login_json(self):
+        try:
+            length = int(self.headers.get("Content-Length", 0))
+        except ValueError:
+            return None
+        if length <= 0 or length > 8192:
+            return None
+        try:
+            data = json.loads(self.rfile.read(length).decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return None
+        return data if isinstance(data, dict) else None
+
+    def _handle_login(self):
+        if not password_is_configured():
+            self._send_error_json(404, "Access password is not configured")
+            return
+
+        ip = get_client_ip(self)
+        now = time.time()
+        with LOGIN_FAILURES_LOCK:
+            count, window_start = LOGIN_FAILURES.get(ip, (0, now))
+            if now - window_start >= 600:
+                count, window_start = 0, now
+            if count >= 5:
+                retry_after = max(1, int(600 - (now - window_start)))
+                self._send_error_json(429, f"Too many attempts. Try again in {retry_after} seconds.")
+                return
+
+        data = self._read_login_json()
+        password = data.get("password", "") if data else ""
+        if not isinstance(password, str) or not verify_access_password(password):
+            with LOGIN_FAILURES_LOCK:
+                count, window_start = LOGIN_FAILURES.get(ip, (0, now))
+                if now - window_start >= 600:
+                    count, window_start = 0, now
+                LOGIN_FAILURES[ip] = (count + 1, window_start)
+            self._send_error_json(401, "Incorrect password")
+            return
+
+        with LOGIN_FAILURES_LOCK:
+            LOGIN_FAILURES.pop(ip, None)
+        token = secrets.token_urlsafe(32)
+        with SESSIONS_LOCK:
+            SESSIONS[token] = now + SESSION_TTL_SECONDS
+            # Opportunistically remove expired sessions to keep memory bounded.
+            for old_token, expiry in list(SESSIONS.items()):
+                if expiry <= now:
+                    SESSIONS.pop(old_token, None)
+        self._send_json(
+            {"authenticated": True, "expires_in": SESSION_TTL_SECONDS},
+            extra_headers={
+                "Set-Cookie": (
+                    f"{SESSION_COOKIE}={token}; Path=/; Max-Age={SESSION_TTL_SECONDS}; "
+                    "HttpOnly; SameSite=Strict"
+                )
+            },
+        )
+
+    def _handle_logout(self):
+        token = self._get_session_token()
+        if token:
+            with SESSIONS_LOCK:
+                SESSIONS.pop(token, None)
+        self._send_json(
+            {"authenticated": False},
+            extra_headers={
+                "Set-Cookie": f"{SESSION_COOKIE}=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict"
+            },
+        )
+
     # ---- utility responses -------------------------------------------------
 
-    def _send_json(self, obj, status=200):
+    def _send_json(self, obj, status=200, extra_headers=None):
         body = json.dumps(obj).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -468,6 +633,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
+        for name, value in (extra_headers or {}).items():
+            self.send_header(name, value)
         self.end_headers()
         self.wfile.write(body)
 
@@ -482,6 +649,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _send_error_json(self, status, message):
+        if self.command in ("POST", "PUT"):
+            self.close_connection = True
         self._send_json({"error": message}, status=status)
 
     def log_message(self, fmt, *args):
@@ -501,6 +670,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
         try:
             if path == "/" or path == "/index.html":
                 self._serve_index()
+            elif path == "/api/auth/status":
+                required = password_is_configured()
+                self._send_json({
+                    "required": required,
+                    "authenticated": (not required) or self._is_authenticated(),
+                })
+            elif not self._require_auth():
+                return
+            elif path == "/api/network":
+                port = self.server.server_port
+                self._send_json({"urls": [f"http://{ip}:{port}" for ip in get_lan_ips()]})
             elif path == "/api/files":
                 self._send_json({"files": list_shared_files()})
             elif path == "/api/config":
@@ -520,11 +700,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
         parsed = urllib.parse.urlsplit(self.path)
         path = urllib.parse.unquote(parsed.path)
         try:
+            if not self._require_auth():
+                return
             if path.startswith("/files/"):
                 self._serve_download(path[len("/files/") :], parsed.query, head=True)
             else:
-                self.send_response(200)
-                self.end_headers()
+                self._send_error_json(404, "Not found")
         except (BrokenPipeError, ConnectionResetError):
             pass
 
@@ -536,7 +717,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
         parsed = urllib.parse.urlsplit(self.path)
         path = urllib.parse.unquote(parsed.path)
         try:
-            if path == "/api/upload":
+            if path == "/api/auth/login":
+                self._handle_login()
+            elif path == "/api/auth/logout":
+                self._handle_logout()
+            elif not self._require_auth():
+                return
+            elif path == "/api/upload":
                 self._handle_upload()
             elif path == "/api/messages":
                 self._handle_new_message()
@@ -551,6 +738,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         parsed = urllib.parse.urlsplit(self.path)
         path = urllib.parse.unquote(parsed.path)
         try:
+            if not self._require_auth():
+                return
             if path == "/api/config":
                 self._handle_update_config()
             else:
@@ -564,6 +753,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         parsed = urllib.parse.urlsplit(self.path)
         path = urllib.parse.unquote(parsed.path)
         try:
+            if not self._require_auth():
+                return
             if path.startswith("/api/messages/"):
                 self._handle_delete_message(path[len("/api/messages/") :])
             elif path.startswith("/files/"):
@@ -594,7 +785,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _serve_download(self, raw_name, query, head=False):
-        name = safe_filename(urllib.parse.unquote(raw_name))
+        name = safe_filename(raw_name)
         full = os.path.join(SHARE_DIR, name)
 
         if (
@@ -664,7 +855,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         safe_header_name = name.replace('"', "'")
         self.send_header(
             "Content-Disposition",
-            f'{disposition}; filename="{safe_header_name}"',
+            f'{disposition}; filename="{safe_header_name.encode("ascii","replace").decode()}"; '
+            f"filename*=UTF-8''{urllib.parse.quote(name)}",
         )
         if status == 206:
             self.send_header("Content-Range", f"bytes {start}-{end}/{file_size}")
@@ -753,6 +945,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._send_error_json(400, "Invalid JSON body")
             return
 
+        if not isinstance(data, dict):
+            self._send_error_json(400, "JSON body must be an object")
+            return
         text = (data.get("text") or "").strip()
         if not text:
             self._send_error_json(400, "Message text is required")
@@ -778,7 +973,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self._send_json({"messages": new_messages})
 
     def _handle_delete_file(self, raw_name):
-        name = safe_filename(urllib.parse.unquote(raw_name))
+        name = safe_filename(raw_name)
         full = os.path.join(SHARE_DIR, name)
         if (
             os.path.islink(full)
@@ -806,6 +1001,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._send_error_json(400, "Invalid JSON body")
             return
 
+        if not isinstance(data, dict):
+            self._send_error_json(400, "JSON body must be an object")
+            return
         cfg = get_config()
         title = (data.get("title") or "").strip()
         if title:
@@ -820,12 +1018,12 @@ class ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
 
 
 def main():
-    port = 8000
-    if len(sys.argv) > 1:
-        try:
-            port = int(sys.argv[1])
-        except ValueError:
-            print(f"Ignoring invalid port {sys.argv[1]!r}, using 8000")
+    parser = argparse.ArgumentParser(description="Dock LAN file-sharing server")
+    parser.add_argument("port", nargs="?", type=int, default=8000, help="HTTP port (default: 8000)")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--set-password", action="store_true", help="set or change the shared Dock access password")
+    group.add_argument("--disable-password", action="store_true", help="disable Dock password authentication")
+    args = parser.parse_args()
 
     os.makedirs(SHARE_DIR, mode=0o700, exist_ok=True)
 
@@ -833,26 +1031,55 @@ def main():
         save_json(CONFIG_PATH, dict(DEFAULT_CONFIG))
     if not os.path.exists(SECURITY_PATH):
         save_json(SECURITY_PATH, dict(DEFAULT_SECURITY))
+    try:
+        os.chmod(SECURITY_PATH, 0o600)
+    except OSError:
+        pass
+    if not os.path.exists(MESSAGES_PATH):
+        save_json(MESSAGES_PATH, [])
+
+    if args.set_password:
+        password = getpass.getpass("New Dock password (at least 12 characters): ")
+        confirm = getpass.getpass("Confirm password: ")
+        if len(password) < 12:
+            parser.error("Password must contain at least 12 characters.")
+        if password != confirm:
+            parser.error("Passwords do not match.")
+        set_access_password(password)
+        print("Dock access password saved in security.json (salted PBKDF2 hash only).")
+        return
+
+    if args.disable_password:
+        sec = get_security()
+        sec["password_salt"] = ""
+        sec["password_hash"] = ""
+        save_json(SECURITY_PATH, sec)
         try:
             os.chmod(SECURITY_PATH, 0o600)
         except OSError:
             pass
-    if not os.path.exists(MESSAGES_PATH):
-        save_json(MESSAGES_PATH, [])
+        print("Dock password authentication disabled.")
+        return
 
-    server = ThreadingHTTPServer(("0.0.0.0", port), Handler)
+    if not 1 <= args.port <= 65535:
+        parser.error("Port must be between 1 and 65535.")
+
+    server = ThreadingHTTPServer(("0.0.0.0", args.port), Handler)
     lan_ips = get_lan_ips()
     cfg = get_config()
     sec = get_security()
 
     print("=" * 64)
     print(f'  {cfg["title"]} is running')
-    print(f"  On this computer:  http://localhost:{port}")
+    print(f"  On this computer:  http://localhost:{args.port}")
     for ip in lan_ips:
-        print(f"  On your network:   http://{ip}:{port}")
+        print(f"  On your network:   http://{ip}:{args.port}")
     print(f"  Sharing folder:    {SHARE_DIR}")
     print(f"  Max upload:        {human_size(sec['max_upload_bytes']) if sec['max_upload_bytes'] > 0 else 'unlimited'}")
-    print(f"  Allowed networks:  {', '.join(sec['allowed_networks']) if sec['allowed_networks'] else 'ALL'}")
+    print(f"  Allowed networks:  {', '.join(sec['allowed_networks']) if sec['allowed_networks'] else 'ALL reachable interfaces'}")
+    print(f"  Password access:   {'enabled (12-hour sessions)' if password_is_configured() else 'DISABLED - run: python server.py --set-password'}")
+    if not password_is_configured():
+        print("  WARNING: Anyone on an allowed/reachable network can manage shared files and messages.")
     print("  Press Ctrl+C to stop")
     print("=" * 64)
 
